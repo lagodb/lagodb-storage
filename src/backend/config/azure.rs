@@ -51,6 +51,24 @@ impl MicrosoftAzureBuilderDefaultChain for MicrosoftAzureBuilder {
 }
 
 impl AzureStoreConfig {
+    /// Well-known storage account used by Azurite and the legacy Azure Storage
+    /// Emulator when `use_emulator` is true and no explicit account is set.
+    pub const EMULATOR_ACCOUNT: &'static str = "devstoreaccount1";
+
+    /// Resolve the effective Azure storage account from an optional configured
+    /// account and emulator flag.
+    pub fn resolve_account(
+        account: Option<&str>,
+        use_emulator: bool,
+    ) -> Option<&str> {
+        account.or(use_emulator.then_some(Self::EMULATOR_ACCOUNT))
+    }
+
+    /// Return the effective Azure account that [`Self::build_store`] connects to.
+    pub fn effective_account(&self) -> Option<&str> {
+        Self::resolve_account(self.account.as_deref(), self.use_emulator)
+    }
+
     fn uses_default_chain(&self) -> bool {
         self.access_key.is_none()
             && self.bearer_token.is_none()
@@ -115,7 +133,7 @@ impl AzureStoreConfig {
             builder = builder.with_environment_credentials();
         }
         builder = builder.with_container_name(container);
-        if let Some(account) = &self.account {
+        if let Some(account) = self.effective_account() {
             builder = builder.with_account(account);
         }
         if let Some(endpoint) = &self.endpoint {
@@ -158,7 +176,8 @@ impl AzureStoreConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::SecretString;
+    use crate::backend::{SecretString, StoreConfig};
+    use crate::object::BackendDataIdentity;
 
     #[test]
     fn default_chain_imports_only_azure_credential_discovery_config() {
@@ -240,12 +259,39 @@ mod tests {
             }
             .uses_default_chain()
         );
-        assert!(
-            !AzureStoreConfig {
+        let emulator_default = AzureStoreConfig {
+            use_emulator: true,
+            ..AzureStoreConfig::default()
+        };
+        let emulator_explicit_default = AzureStoreConfig {
+            account: Some(AzureStoreConfig::EMULATOR_ACCOUNT.to_owned()),
+            use_emulator: true,
+            ..AzureStoreConfig::default()
+        };
+        let emulator_custom = AzureStoreConfig {
+            account: Some("custom".to_owned()),
+            use_emulator: true,
+            ..AzureStoreConfig::default()
+        };
+        assert!(!emulator_default.uses_default_chain());
+        assert_eq!(
+            emulator_default.effective_account(),
+            Some(AzureStoreConfig::EMULATOR_ACCOUNT)
+        );
+        assert_eq!(emulator_custom.effective_account(), Some("custom"));
+        assert_eq!(AzureStoreConfig::default().effective_account(), None);
+        assert_eq!(
+            BackendDataIdentity::from_config(&StoreConfig::Azure(emulator_default)),
+            BackendDataIdentity::from_config(&StoreConfig::Azure(
+                emulator_explicit_default
+            ))
+        );
+        assert_ne!(
+            BackendDataIdentity::from_config(&StoreConfig::Azure(AzureStoreConfig {
                 use_emulator: true,
                 ..AzureStoreConfig::default()
-            }
-            .uses_default_chain()
+            })),
+            BackendDataIdentity::from_config(&StoreConfig::Azure(emulator_custom))
         );
     }
 }

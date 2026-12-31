@@ -19,7 +19,7 @@ impl BackendDataIdentity {
                 base_url: config.base_url.as_deref().map(Arc::from),
             },
             StoreConfig::Azure(config) => BackendDataIdentityKind::Azure {
-                account: config.account.as_deref().map(Arc::from),
+                account: config.effective_account().map(Arc::from),
                 endpoint: config.endpoint.as_deref().map(Arc::from),
                 use_emulator: config.use_emulator,
             },
