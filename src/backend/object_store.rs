@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
-use object_store::path::Path as StoreObjectPath;
+use object_store::path::{Path as StoreObjectPath, PathPart};
 use object_store::{
     Error as ObjectStoreError, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode,
     PutOptions,
@@ -17,6 +17,94 @@ use tracing::warn;
 use super::ObjectBackend;
 use crate::error::{StorageError, StorageResult};
 use crate::object::{ListEntry, ObjectInfo, ObjectPath};
+
+/// Path validation contract shared between [`ObjectStoreBackend`] and
+/// callers that parse materialized physical object keys and prefixes.
+///
+/// Validation runs directly against [`PathPart::parse`] without allocating
+/// intermediate `String` buffers, ensuring exact agreement with
+/// [`ObjectStoreBackend`]'s lossless key handling.
+pub struct ObjectStorePathContract;
+
+impl ObjectStorePathContract {
+    /// Validate a complete physical object key (non-empty, no leading/trailing
+    /// `'/'`, no empty segments, no `.` or `..` segments, no ASCII control
+    /// bytes).
+    pub fn validate_key(key: &str) -> StorageResult<()> {
+        if key.is_empty() {
+            return Err(StorageError::invalid_path("missing object key"));
+        }
+        if key.starts_with('/') || key.ends_with('/') {
+            return Err(StorageError::invalid_path(format!(
+                "object key {key:?} cannot be represented losslessly by object_store"
+            )));
+        }
+        for segment in key.split('/') {
+            if segment.is_empty() {
+                return Err(StorageError::invalid_path(format!(
+                    "object key {key:?} must not contain empty path segments"
+                )));
+            }
+            PathPart::parse(segment).map_err(|error| {
+                StorageError::invalid_path(format!(
+                    "object key {key:?} cannot be represented losslessly by object_store: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Validate a physical directory prefix (such as a table root, server
+    /// `scope`, or `list` prefix), allowing at most one trailing `'/'`.
+    pub fn validate_directory_prefix(prefix: &str) -> StorageResult<()> {
+        let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+        if trimmed.is_empty() {
+            return Err(StorageError::invalid_path(format!(
+                "prefix {prefix:?} cannot be represented losslessly by object_store"
+            )));
+        }
+        Self::validate_key(trimmed)
+    }
+
+    /// Validate a literal key prefix (such as an Iceberg REST vended
+    /// credential prefix) that does not need to end at a path-segment boundary.
+    ///
+    /// Completed segments before any `'/'` must satisfy [`PathPart::parse`];
+    /// an incomplete trailing segment may be `"."` or `".."` (matching keys
+    /// such as `data/.hidden.parquet`), while empty segments and ASCII control
+    /// characters remain rejected.
+    pub fn validate_key_prefix(prefix: &str) -> StorageResult<()> {
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        if prefix.starts_with('/') {
+            return Err(StorageError::invalid_path(format!(
+                "prefix {prefix:?} must not contain empty path segments"
+            )));
+        }
+        if let Some(directory) = prefix.strip_suffix('/') {
+            if directory.is_empty() {
+                return Err(StorageError::invalid_path(format!(
+                    "prefix {prefix:?} cannot be represented losslessly by object_store"
+                )));
+            }
+            return Self::validate_key(directory);
+        }
+        let (completed, tail) = match prefix.rsplit_once('/') {
+            Some((completed, tail)) => (Some(completed), tail),
+            None => (None, prefix),
+        };
+        if let Some(completed) = completed {
+            Self::validate_key(completed)?;
+        }
+        if tail.chars().any(|ch| ch.is_ascii_control()) {
+            return Err(StorageError::invalid_path(format!(
+                "prefix {prefix:?} cannot be represented losslessly by object_store"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Adapter that exposes any [`ObjectStore`] client as an [`ObjectBackend`].
 ///
@@ -39,11 +127,28 @@ impl ObjectStoreBackend {
         }
     }
 
+    fn parse_object_path(key: &str) -> StorageResult<StoreObjectPath> {
+        if key.is_empty() {
+            return Err(StorageError::invalid_path("missing object key"));
+        }
+        let parsed = StoreObjectPath::parse(key).map_err(|error| {
+            StorageError::invalid_path(format!(
+                "object key {key:?} cannot be represented losslessly by object_store: {error}"
+            ))
+        })?;
+        if parsed.as_ref() != key {
+            return Err(StorageError::invalid_path(format!(
+                "object key {key:?} cannot be represented losslessly by object_store"
+            )));
+        }
+        Ok(parsed)
+    }
+
     fn location(&self, key: &ObjectPath) -> StorageResult<StoreObjectPath> {
         if self.bucket != key.bucket() {
             return Err(StorageError::not_found(key.to_string()));
         }
-        Ok(StoreObjectPath::from(key.key()))
+        Self::parse_object_path(key.key())
     }
 
     /// Returns `true` when this backend is responsible for `bucket`.
@@ -53,14 +158,25 @@ impl ObjectStoreBackend {
         self.bucket == bucket
     }
 
-    fn prefix_path(&self, prefix: Option<&str>) -> Option<StoreObjectPath> {
-        // `object_store::Path::from` accepts an empty string and produces an empty path, which is
-        // distinct from `None` (= list whole bucket). We collapse `Some("")` to `None` so callers
-        // can pass an empty string without surprise.
-        match prefix {
-            None | Some("") => None,
-            Some(p) => Some(StoreObjectPath::from(p)),
+    fn parse_prefix_path(
+        prefix: Option<&str>,
+    ) -> StorageResult<Option<StoreObjectPath>> {
+        // `object_store::Path::parse` collapses `""` and `"/"` into `Path::ROOT`,
+        // and `ListClientExt::list_paginated` appends `'/'` to any non-empty
+        // `Path`. Collapse `None`/`Some("")` to whole-bucket listing, accept at
+        // most one optional trailing `'/'` for directory prefixes, and reject
+        // any prefix that `object_store::Path` cannot represent losslessly
+        // (leading `'/'`, empty segments `//`, `.`/`..`, or control bytes).
+        let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) else {
+            return Ok(None);
+        };
+        let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+        if trimmed.is_empty() {
+            return Err(StorageError::invalid_path(format!(
+                "list prefix {prefix:?} cannot be represented losslessly by object_store"
+            )));
         }
+        Self::parse_object_path(trimmed).map(Some)
     }
 }
 
@@ -68,9 +184,18 @@ impl ObjectStoreBackend {
 impl ObjectBackend for ObjectStoreBackend {
     async fn head(&self, key: &ObjectPath) -> StorageResult<ObjectInfo> {
         let location = self.location(key)?;
-        let meta = self.store.head(&location).await.map_err(|error| {
-            StorageError::backend_source(format!("head object {key}"), error)
-        })?;
+        let meta = self
+            .store
+            .head(&location)
+            .await
+            .map_err(|error| match error {
+                ObjectStoreError::NotFound { .. } => {
+                    StorageError::not_found(key.to_string())
+                }
+                error => {
+                    StorageError::backend_source(format!("head object {key}"), error)
+                }
+            })?;
         Ok(ObjectInfo {
             size: meta.size,
             etag: meta.e_tag,
@@ -87,11 +212,14 @@ impl ObjectBackend for ObjectStoreBackend {
             .store
             .get_range(&location, range.clone())
             .await
-            .map_err(|error| {
-                StorageError::backend_source(
+            .map_err(|error| match error {
+                ObjectStoreError::NotFound { .. } => {
+                    StorageError::not_found(key.to_string())
+                }
+                error => StorageError::backend_source(
                     format!("read object range {range:?} for {key}"),
                     error,
-                )
+                ),
             })?;
         Ok(data)
     }
@@ -193,17 +321,50 @@ impl ObjectBackend for ObjectStoreBackend {
             // possibly-empty namespace — an empty stream is the more accurate signal.
             return stream::empty().boxed();
         }
-        let prefix = self.prefix_path(prefix);
+        let prefix = match Self::parse_prefix_path(prefix) {
+            Ok(prefix) => prefix,
+            Err(error) => return stream::once(async move { Err(error) }).boxed(),
+        };
+        // `object_store`'s S3/Azure LIST parsers invoke `Path::parse()`, which
+        // strips a trailing `'/'` from directory-marker objects (e.g.
+        // `"warehouse/orders/"` becomes `"warehouse/orders"`). Enforce that
+        // every returned entry stays strictly underneath the requested
+        // directory prefix so `DeleteTree` and prefix consumers can never
+        // escape to a sibling object outside the prefix.
+        //
+        // Upstream limitation: nested zero-byte directory markers inside the
+        // prefix (`"warehouse/orders/sub/"`) are normalized to
+        // `"warehouse/orders/sub"` before reaching `ObjectStoreBackend`, so
+        // full directory-marker preservation requires an upstream
+        // `object_store` LIST parser change. This layer intentionally enforces
+        // the requested directory-prefix boundary rather than forking
+        // `object_store` or maintaining custom provider LIST parsers; callers
+        // (`DeleteTree`, connectors, orphan cleanup) should not add ad-hoc
+        // deduplication because physical identity is already lost upstream.
+        let required_dir_prefix =
+            prefix.as_ref().map(|path| format!("{}/", path.as_ref()));
         let bucket_label = bucket.to_string();
         self.store
             .list(prefix.as_ref())
             .map(move |result| match result {
-                Ok(meta) => Ok(ListEntry {
-                    key: meta.location.to_string(),
-                    size: meta.size,
-                    etag: meta.e_tag,
-                    last_modified_ms: Some(meta.last_modified.timestamp_millis()),
-                }),
+                Ok(meta) => {
+                    let key = meta.location.to_string();
+                    if let Some(dir_prefix) = required_dir_prefix.as_deref()
+                        && !key.starts_with(dir_prefix)
+                    {
+                        return Err(StorageError::invalid_path(format!(
+                            "listed object key {key:?} fell outside requested prefix {dir_prefix:?}"
+                        )));
+                    }
+                    Ok(ListEntry {
+                        key,
+                        size: meta.size,
+                        etag: meta.e_tag,
+                        last_modified_ms: Some(
+                            meta.last_modified.timestamp_millis(),
+                        ),
+                    })
+                }
                 Err(error) => Err(StorageError::backend_source(
                     format!("list objects in bucket {bucket_label}"),
                     error,
@@ -244,19 +405,15 @@ impl ObjectBackend for ObjectStoreBackend {
         }
 
         // `ObjectStore::delete_stream` takes a `BoxStream<'static, Result<Path, ObjectStoreError>>`;
-        // build that adapter once and forward.
+        // validate each key losslessly and carry any `StorageError` transparently
+        // through the stream without silently re-encoding `%` or collapsing `//`.
         let key_paths: BoxStream<'static, object_store::Result<StoreObjectPath>> =
-            keys.map(|item| match item {
-                Ok(key) => Ok(StoreObjectPath::from(key)),
-                Err(error) => {
-                    // Surface upstream errors back into the object_store stream as a generic
-                    // backend error so the bulk-delete machinery propagates them. Using
-                    // `Generic` avoids needing the original payload to roundtrip.
-                    Err(ObjectStoreError::Generic {
+            keys.map(|item| {
+                item.and_then(|key| Self::parse_object_path(&key))
+                    .map_err(|error| ObjectStoreError::Generic {
                         store: "lagodb-storage",
-                        source: Box::new(std::io::Error::other(error.to_string())),
+                        source: Box::new(error),
                     })
-                }
             })
             .boxed();
 
@@ -266,6 +423,19 @@ impl ObjectBackend for ObjectStoreBackend {
             .map(move |result| match result {
                 Ok(path) => Ok(path.to_string()),
                 Err(ObjectStoreError::NotFound { path, .. }) => Ok(path),
+                Err(ObjectStoreError::Generic {
+                    store: "lagodb-storage",
+                    source,
+                }) => match source.downcast::<StorageError>() {
+                    Ok(error) => Err(*error),
+                    Err(source) => Err(StorageError::backend_source(
+                        format!("delete object in bucket {bucket_label}"),
+                        ObjectStoreError::Generic {
+                            store: "lagodb-storage",
+                            source,
+                        },
+                    )),
+                },
                 Err(error) => Err(StorageError::backend_source(
                     format!("delete object in bucket {bucket_label}"),
                     error,
@@ -329,191 +499,4 @@ async fn stream_file_to_multipart<U: MultipartUpload + ?Sized>(
 }
 
 #[cfg(test)]
-mod tests {
-    use object_store::memory::InMemory;
-
-    use super::*;
-    #[tokio::test]
-    async fn adapts_object_store_bucket_reads() {
-        let store = Arc::new(InMemory::new());
-        let location = StoreObjectPath::from("path/file.txt");
-        store
-            .put(&location, b"hello object store".as_ref().into())
-            .await
-            .unwrap();
-
-        let backend = ObjectStoreBackend::for_bucket(store, "bucket");
-        let key = ObjectPath::new("bucket", "path/file.txt").unwrap();
-
-        let info = backend.head(&key).await.unwrap();
-        assert_eq!(info.size, 18);
-        let data = backend.get_range(&key, 6..12).await.unwrap();
-        assert_eq!(&data[..], b"object");
-    }
-
-    #[tokio::test]
-    async fn list_returns_objects_under_prefix_and_strips_bucket_label() {
-        use futures::TryStreamExt;
-
-        let store = Arc::new(InMemory::new());
-        for path in ["a/1", "a/2", "b/3"] {
-            store
-                .put(&StoreObjectPath::from(path), b"x".as_ref().into())
-                .await
-                .unwrap();
-        }
-        let backend = ObjectStoreBackend::for_bucket(store, "bucket");
-
-        let entries = backend.list("bucket", Some("a/"));
-        let mut keys: Vec<String> = entries
-            .map_ok(|entry| entry.key)
-            .try_collect()
-            .await
-            .unwrap();
-        keys.sort();
-        assert_eq!(keys, vec!["a/1".to_string(), "a/2".to_string()]);
-
-        let entries = backend.list("bucket", None);
-        let mut keys: Vec<String> = entries
-            .map_ok(|entry| entry.key)
-            .try_collect()
-            .await
-            .unwrap();
-        keys.sort();
-        assert_eq!(
-            keys,
-            vec!["a/1".to_string(), "a/2".to_string(), "b/3".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn list_on_unrelated_pinned_bucket_yields_empty_stream() {
-        use futures::TryStreamExt;
-
-        let store = Arc::new(InMemory::new());
-        store
-            .put(&StoreObjectPath::from("only-here"), b"x".as_ref().into())
-            .await
-            .unwrap();
-        let backend = ObjectStoreBackend::for_bucket(store, "bucket-a");
-
-        let keys: Vec<String> = backend
-            .list("bucket-b", None)
-            .map_ok(|entry| entry.key)
-            .try_collect()
-            .await
-            .unwrap();
-
-        assert!(
-            keys.is_empty(),
-            "list against an unrelated bucket must be empty"
-        );
-    }
-
-    #[tokio::test]
-    async fn delete_existing_or_missing_succeeds_idempotently() {
-        let store = Arc::new(InMemory::new());
-        store
-            .put(&StoreObjectPath::from("doomed"), b"bye".as_ref().into())
-            .await
-            .unwrap();
-
-        let backend = ObjectStoreBackend::for_bucket(store, "bucket");
-        let key = ObjectPath::new("bucket", "doomed").unwrap();
-
-        backend.delete(&key).await.unwrap();
-        // Second delete is idempotent: backend disagreement on existed-vs-missing is hidden by
-        // the trait contract.
-        backend.delete(&key).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn delete_stream_removes_listed_keys_and_passes_through_already_missing() {
-        use futures::stream;
-        use futures::{StreamExt, TryStreamExt};
-
-        let store = Arc::new(InMemory::new());
-        for path in ["a/1", "a/2", "a/3"] {
-            store
-                .put(&StoreObjectPath::from(path), b"x".as_ref().into())
-                .await
-                .unwrap();
-        }
-        let backend = ObjectStoreBackend::for_bucket(store.clone(), "bucket");
-
-        let keys = stream::iter(
-            [
-                "a/1".to_string(),
-                "a/2".to_string(),
-                "a/never-existed".to_string(),
-            ]
-            .into_iter()
-            .map(Ok),
-        )
-        .boxed();
-
-        let mut deleted: Vec<String> = backend
-            .delete_stream("bucket", keys)
-            .try_collect()
-            .await
-            .unwrap();
-        deleted.sort();
-        assert_eq!(
-            deleted,
-            vec![
-                "a/1".to_string(),
-                "a/2".to_string(),
-                "a/never-existed".to_string()
-            ]
-        );
-
-        // Surviving object stays.
-        let remaining: Vec<String> = backend
-            .list("bucket", None)
-            .map_ok(|entry| entry.key)
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(remaining, vec!["a/3".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn put_from_file_streams_bytes_through_multipart_upload() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        use tokio::io::AsyncWriteExt;
-
-        static NONCE: AtomicU64 = AtomicU64::new(0);
-
-        let tmp = {
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
-            std::path::PathBuf::from("/tmp").join(format!(
-                "lagodb-storage-object-store-put-{}-{stamp}-{nonce}",
-                std::process::id(),
-            ))
-        };
-        tokio::fs::create_dir_all(&tmp).await.unwrap();
-        let staging_path = tmp.join("staging");
-        let mut file = tokio::fs::File::create(&staging_path).await.unwrap();
-        let data = b"put_from_file-bytes".to_vec();
-        file.write_all(&data).await.unwrap();
-        file.flush().await.unwrap();
-
-        let store = Arc::new(InMemory::new());
-        let backend = ObjectStoreBackend::for_bucket(store.clone(), "bucket");
-        let key = ObjectPath::new("bucket", "uploaded.txt").unwrap();
-
-        let info = backend
-            .put_from_file(&key, &staging_path, data.len() as u64)
-            .await
-            .unwrap();
-
-        assert_eq!(info.size, data.len() as u64);
-        let readback = backend.get_range(&key, 0..info.size).await.unwrap();
-        assert_eq!(readback, data);
-    }
-}
+mod tests;

@@ -48,6 +48,7 @@ pub use credentials::{
 pub(crate) use managed::ManagedStoreSlot;
 pub use managed::{ManagedStoreRefresh, ManagedStoreRegistry};
 pub use memory::MemoryObjectBackend;
+pub use object_store::ObjectStorePathContract;
 pub(crate) use pool::BackendPool;
 pub use probe::StorageProbeResult;
 pub use secret::SecretString;

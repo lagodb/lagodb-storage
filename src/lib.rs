@@ -20,8 +20,9 @@ mod transport;
 pub use backend::{
     AwsAssumeRole, AwsCredentialConfig, AwsCredentialOptions, AwsCredentialSource,
     AzureStoreConfig, GcsStoreConfig, ManagedStoreRefresh, ManagedStoreRegistry,
-    MemoryObjectBackend, ObjectBackend, S3Authentication, S3CompatibleStoreConfig,
-    S3Encryption, S3StoreConfig, SecretString, StorageProbeResult, StoreConfig,
+    MemoryObjectBackend, ObjectBackend, ObjectStorePathContract, S3Authentication,
+    S3CompatibleStoreConfig, S3Encryption, S3StoreConfig, SecretString,
+    StorageProbeResult, StoreConfig,
 };
 pub use builder::StorageServerBuilder;
 pub use cache::{

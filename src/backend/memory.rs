@@ -161,13 +161,10 @@ impl ObjectBackend for MemoryObjectBackend {
         bucket: &str,
         keys: BoxStream<'static, StorageResult<String>>,
     ) -> BoxStream<'static, StorageResult<String>> {
-        // Note: this implementation calls `ObjectPath::new` which can reject keys with
-        // invalid path components. `ObjectStoreBackend::delete_stream` does not have this
-        // failure mode (it constructs `ObjectPath::from(key)` directly). The divergence is
-        // intentional and harmless in practice: this Memory backend is for tests and local
-        // embedding, the keys it sees come from `Self::list` (which never produces an
-        // invalid component), and the `?` here gives a precise error if a test ever feeds
-        // hand-crafted keys.
+        // Validate each key with `ObjectPath::new`; `ObjectStoreBackend::delete_stream`
+        // performs its own lossless `object_store::Path` validation. Keys coming from
+        // `Self::list` are always valid, and `?` surfaces a precise `InvalidPath` error
+        // if a caller feeds an empty key.
         let bucket = bucket.to_string();
         let objects = self.objects.clone();
         keys.map(move |item| {
